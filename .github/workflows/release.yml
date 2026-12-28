@@ -1,0 +1,120 @@
+name: Release APK
+
+on:
+  push:
+    tags: ['v*']
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag (e.g. v4.2.1); created at the selected ref if missing"
+        required: true
+        type: string
+
+# A new release tag supersedes any in-progress run for the same tag.
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Checkout
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+
+      - name: Set up JDK 17
+        uses: actions/setup-java@cf277c60eb25467037889841efdb72551f06f6c3 # v4.9.1
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - name: Setup Gradle
+        uses: gradle/actions/setup-gradle@d9c87d481d55275bb5441eef3fe0e46805f9ef70 # v3.5.0
+
+      # Same supply-chain gate as build-apk.yml: verify pinned AARs before
+      # any Gradle build step runs.
+      - name: Verify pinned artifacts
+        run: |
+          set -euo pipefail
+          cd /tmp
+          curl -fsSL --retry 3 --max-time 300 "https://jitpack.io/com/github/k2-fsa/sherpa-onnx/sherpa-onnx/1.13.8/sherpa-onnx-1.13.8.aar" -o sherpa-onnx-1.13.8.aar
+          curl -fsSL --retry 3 --max-time 300 "https://repo1.maven.org/maven2/com/alphacephei/vosk-android/0.3.32/vosk-android-0.3.32.aar" -o vosk-android-0.3.32.aar
+          curl -fsSL --retry 3 --max-time 300 "https://repo1.maven.org/maven2/net/java/dev/jna/jna/5.17.0/jna-5.17.0.aar" -o jna-5.17.0.aar
+          test "$(grep -cE "^[0-9a-f]{64}  (sherpa-onnx-|vosk-android-|jna-)" "$GITHUB_WORKSPACE/gradle/sherpa-onnx.PROVENANCE")" -eq 3
+          grep -E "^[0-9a-f]{64}  (sherpa-onnx-|vosk-android-|jna-)" "$GITHUB_WORKSPACE/gradle/sherpa-onnx.PROVENANCE" | sha256sum -c -
+
+      - name: Install Android SDK 37.1
+        run: |
+          set -euo pipefail
+          : "${ANDROID_HOME:?ANDROID_HOME must be set by the runner image}"
+          test -x "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager"
+          "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --install "platforms;android-37.1" "build-tools;37.0.0"
+
+      - name: Build release APKs
+        run: ./gradlew assembleRelease --stacktrace
+
+      - name: Sign release APKs
+        env:
+          KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+        run: |
+          set -euo pipefail
+          BT="$ANDROID_HOME/build-tools/37.0.0"
+          KEYSTORE="$RUNNER_TEMP/release.keystore"
+          if [ -n "$KEYSTORE_BASE64" ]; then
+            echo "Signing with the configured release keystore."
+            printf '%s' "$KEYSTORE_BASE64" | base64 -d > "$KEYSTORE"
+            : "${KEYSTORE_PASSWORD:?ANDROID_KEYSTORE_PASSWORD secret is missing}"
+            : "${KEY_ALIAS:?ANDROID_KEY_ALIAS secret is missing}"
+            : "${KEY_PASSWORD:?ANDROID_KEY_PASSWORD secret is missing}"
+          else
+            echo "::warning::No ANDROID_KEYSTORE_BASE64 secret configured; signing with a throwaway CI debug key. Add the Android signing secrets for upgradeable releases."
+            KEY_ALIAS="sayboard-ci-debug"
+            KEYSTORE_PASSWORD="$(openssl rand -hex 16)"
+            KEY_PASSWORD="$KEYSTORE_PASSWORD"
+            keytool -genkeypair -v -keystore "$KEYSTORE" -alias "$KEY_ALIAS" \
+              -keyalg RSA -keysize 2048 -validity 10000 \
+              -storepass "$KEYSTORE_PASSWORD" -keypass "$KEY_PASSWORD" \
+              -dname "CN=Sayboard CI Debug,O=Sayboard,C=IN"
+          fi
+
+          rm -rf signed
+          mkdir -p signed
+          shopt -s nullglob
+          apks=(app/build/outputs/apk/release/*.apk)
+          if [ "${#apks[@]}" -eq 0 ]; then
+            echo "No release APKs found" >&2
+            exit 1
+          fi
+          for apk in "${apks[@]}"; do
+            name="$(basename "$apk")"
+            aligned="$RUNNER_TEMP/$name"
+            "$BT/zipalign" -f -p 4 "$apk" "$aligned"
+            "$BT/apksigner" sign \
+              --ks "$KEYSTORE" --ks-key-alias "$KEY_ALIAS" \
+              --ks-pass "pass:$KEYSTORE_PASSWORD" --key-pass "pass:$KEY_PASSWORD" \
+              --out "signed/$name" "$aligned"
+            "$BT/apksigner" verify --verbose "signed/$name"
+          done
+          ls -lh signed
+
+      - name: Create GitHub release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ inputs.tag || github.ref_name }}
+        run: |
+          set -euo pipefail
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" signed/*.apk --clobber
+          elif git ls-remote --exit-code --tags origin "refs/tags/$TAG" >/dev/null 2>&1; then
+            gh release create "$TAG" signed/*.apk --verify-tag \
+              --title "Sayboard $TAG" --generate-notes
+          else
+            gh release create "$TAG" signed/*.apk --target "$GITHUB_SHA" \
+              --title "Sayboard $TAG" --generate-notes
+          fi
